@@ -84,3 +84,11 @@ node tools/preview.mjs
   1. 建立公開儲存庫 `peterkuo/weight-trend` 並推送本機 `main`。
   2. 啟用 GitHub Pages（`main` 根目錄），設定英文 About 與 Website。
   3. 驗證正式站 `https://peterkuo.github.io/weight-trend/` 的 `version.js`、`offline.html` 與畫面顯示，並執行 `directory-queue` 投遞收錄 `webApps`。
+
+## GitHub 發布紀錄（GH 發布員）
+- **發布時間**：2026-12-26T16:07:19.532Z
+- **GitHub 儲存庫**：https://github.com/peterkuo/weight-trend（Public，分支 `main`）
+- **Pages 來源**：`main` 根目錄（`/`）
+- **正式網址**：https://peterkuo.github.io/weight-trend/
+- **發布版號**：v001
+- **公關佇列**：已透過 `publish-app.mjs weight-trend --sync --queue` 投遞至 `webApps` 待合批收錄。
