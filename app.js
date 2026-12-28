@@ -22,6 +22,7 @@ let toastTimer = 0;
 
 function showToast(message, durationMs = 2000) {
   if (!toast) return;
+  if (blocked) message = tr('writeConflict');
   clearTimeout(toastTimer);
   toast.textContent = String(message ?? '');
   if (typeof toast.showPopover === 'function') {
@@ -53,22 +54,27 @@ function tr(key) {
   return (messages[code] && messages[code][key]) || messages.en[key] || key;
 }
 
+let baseline = null;
 let state = loadState();
+let committed = cloneState(state);
+let writing = 0;
+let blocked = false;
 let editingDate = null;
 let selectedDate = null;
 let showAllEntries = false;
 let undoSnapshot = null;
 let undoLabelKey = '';
 let pendingImport = null;
-let storageWarned = false;
+
 
 function hasPendingWork() {
-  return Boolean(editingDate) || Boolean(el('entryWeight').value.trim()) || Boolean(el('entryNote').value.trim());
+  return blocked || writing > 0 || Boolean(editingDate) || Boolean(el('entryWeight').value.trim()) || Boolean(el('entryNote').value.trim());
 }
 
 function loadState() {
   try {
     const raw = localStorage.getItem(DATA_KEY);
+    baseline = raw;
     if (raw) {
       const parsed = JSON.parse(raw);
       const clean = sanitizeState(parsed);
@@ -80,15 +86,87 @@ function loadState() {
   return createSampleData();
 }
 
-function persistState() {
-  try {
-    localStorage.setItem(DATA_KEY, JSON.stringify(state));
-  } catch {
-    if (!storageWarned) {
-      storageWarned = true;
-      showToast(tr('toastStorageFallback'), 2800);
+// Keep a short-lived revision marker while other tabs receive the storage
+// event. An out-of-date tab must never overwrite a more recent revision.
+function serialized(key, action) {
+  if (!navigator.locks?.request) return Promise.resolve().then(action);
+  const marker = key + ':saved:';
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  return navigator.locks.request(key, async () => {
+    const { held } = await navigator.locks.query();
+    const latest = Math.max(0, ...held.filter(l => l.name.startsWith(marker))
+      .map(l => Number(l.name.slice(marker.length))));
+    if (latest) {
+      for (let i = 0; i < 10; i++) {
+        let current;
+        try { current = JSON.parse(localStorage.getItem(key)); }
+        catch { return null; }
+        if (current?.revision >= latest) break;
+        if (i === 9) return null;
+        await delay(10);
+      }
     }
-  }
+    const result = action();
+    if (result) {
+      await new Promise(resolve => {
+        navigator.locks.request(marker + result.revision, {mode:'shared'}, () => {
+          resolve();
+          return delay(1000);
+        }).catch(resolve);
+      });
+    }
+    return result;
+  });
+}
+
+
+
+
+
+function persistState(day = null) {
+  const draft = cloneState(state);
+  const previous = committed;
+  const expected = baseline;
+  writing++;
+  return serialized(DATA_KEY, () => {
+    let raw, record;
+    try {
+      raw = localStorage.getItem(DATA_KEY);
+      record = JSON.parse(raw);
+    } catch { return null; }
+    if (blocked || (raw && !Array.isArray(record?.entries))) return null;
+    let next = draft;
+    if (raw !== expected) {
+      if (!day || !raw) return null;
+      next = sanitizeState(record);
+      if (!next || next.entries.length !== record.entries.length || next.unit !== previous.unit) return null;
+      const find = s => s.entries.find(e => e.date === day);
+      if (JSON.stringify(find(previous)) !== JSON.stringify(find(next))) return null;
+      const entries = next.entries.filter(e => e.date !== day);
+      if (find(draft)) entries.push(find(draft));
+      next.entries = sortAndDedupeEntries(entries);
+      next.isSample = false;
+      undoSnapshot = null;
+    }
+    const revision = (Number.isSafeInteger(record?.revision) ? record.revision : 0) + 1;
+    const text = JSON.stringify({...next,revision});
+    try { localStorage.setItem(DATA_KEY,text); } catch { return null; }
+    baseline = text;
+    committed = next;
+    return {revision};
+  }).catch(() => null).then(result => {
+    writing--;
+    if (!result) {
+      blocked = true;
+      undoSnapshot = null;
+      showToast(tr('writeConflict'),6000);
+    }
+    if (!writing) {
+      state = cloneState(committed);
+      renderAll();
+    }
+    return !!result;
+  });
 }
 
 function cloneState(s) {
@@ -661,7 +739,7 @@ function deleteEntry(date) {
   if (editingDate === date) cancelEdit();
   if (selectedDate === date) selectedDate = null;
   if (!state.entries.length) state.isSample = false;
-  persistState();
+  persistState(date);
   renderAll();
   showToast(tr('toastDeleted'));
 }
@@ -722,7 +800,7 @@ el('reloadSampleBtn').onclick = () => {
 };
 
 el('undoBtn').onclick = () => {
-  if (!undoSnapshot) return;
+  if (!undoSnapshot || writing || blocked) return;
   state = cloneState(undoSnapshot);
   undoSnapshot = null;
   undoLabelKey = '';
@@ -772,8 +850,9 @@ function stepWeight(delta) {
 el('stepMinus').onclick = () => stepWeight(-0.1);
 el('stepPlus').onclick = () => stepWeight(0.1);
 
-el('logForm').onsubmit = ev => {
+el('logForm').onsubmit = async ev => {
   ev.preventDefault();
+  if (writing || blocked) return showToast(tr('writeConflict'));
   const dateStr = el('entryDate').value.trim();
   if (!parseISODate(dateStr)) {
     showToast(tr('toastInvalidDate'));
@@ -786,6 +865,7 @@ el('logForm').onsubmit = ev => {
     return;
   }
   const note = sanitizeNote(el('entryNote').value);
+  undoSnapshot = null;
   const existsSameDate = state.entries.some(e => e.date === dateStr);
   if (existsSameDate || (editingDate && editingDate !== dateStr)) {
     rememberUndo('toastUpdated');
@@ -798,8 +878,8 @@ el('logForm').onsubmit = ev => {
   selectedDate = dateStr;
 
   const wasEdit = Boolean(editingDate || existsSameDate);
+  if (!await persistState(editingDate && editingDate !== dateStr ? null : dateStr)) return;
   cancelEdit();
-  persistState();
   renderAll();
   showToast(wasEdit ? tr('toastUpdated') : tr('toastSaved'));
 };
